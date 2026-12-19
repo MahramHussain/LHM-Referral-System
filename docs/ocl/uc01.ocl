@@ -1,0 +1,522 @@
+-- UC-01 | T2.2 | Model bindings and observation times in task2-model-dictionary.md
+-- Underscores encode the catalogue's hyphenated identifiers.
+-- Definitions abbreviate expressions over existing roles. No commands are evaluated.
+
+context Referral
+def: unlocked() : Boolean =
+  not self.readOnly and self.dispatch.oclIsUndefined() and
+  (self.effectiveOutcome().oclIsUndefined() or
+   self.effectiveOutcome() = TransmissionOutcome::FAILED)
+def: cleared() : Boolean =
+  self.status = ReferralStatus::DRAFT and
+  (self.referralPackage.oclIsUndefined() or
+   self.referralPackage.status = PackageStatus::DRAFT)
+def: reflects(o : TransmissionOutcome) : Boolean =
+  (o = TransmissionOutcome::UNKNOWN and self.status = ReferralStatus::UNKNOWN) or
+  (o = TransmissionOutcome::FAILED and self.status = ReferralStatus::FAILED) or
+  (o = TransmissionOutcome::CONFIRMED and self.status = ReferralStatus::CONFIRMED)
+
+context ReferralPackage
+def: readyToPrepare() : Boolean =
+  self.isComplete() and
+  (if self.oclIsKindOf(SpecialistReferralPackage)
+   then self.oclAsType(SpecialistReferralPackage).specialty.nonblank()
+   else true endif)
+def: compatible(c : MedicalCentre) : Boolean =
+  if self.gateway.oclIsUndefined() then false
+  else if self.gateway.oclIsKindOf(ModeSpecificExchange)
+       then self.gateway.oclAsType(ModeSpecificExchange).deliveryMode() = c.deliveryMode
+       else false endif
+  endif
+
+context ReferralManagementSystem
+def: owns(r : Referral) : Boolean =
+  if r.oclIsUndefined() then false
+  else self.practitioner.isAuthorised() and
+       r.practitioner.practitionerId = self.practitioner.practitionerId and
+       not self.permitted(r.patient.patientId).oclIsUndefined()
+  endif
+def: editable(r : Referral) : Boolean =
+  if self.owns(r) then r.unlocked() and not r.referralPackage.oclIsUndefined()
+  else false endif
+def: canStart(pid : String, who : String, dest : String) : Boolean =
+  self.practitioner.isAuthorised() and who = self.practitioner.practitionerId and
+  not self.permitted(pid).oclIsUndefined() and not self.destination(dest).oclIsUndefined()
+def: initialView(v : Referral, pid : String, who : String, dest : String) : Boolean =
+  v.readOnly and v.patient.patientId = pid and v.practitioner.practitionerId = who and
+  v.centre.centreId = dest and v.reason.oclIsUndefined() and
+  v.externalCharge.oclIsUndefined() and v.cleared() and
+  v.receipts->isEmpty() and v.resolutions->isEmpty() and
+  not v.referralPackage.oclIsUndefined() and v.referralPackage.documents->isEmpty()
+def: canNotify(r : Referral, claims : Set(String)) : Boolean =
+  if self.owns(r) then
+    r.effectiveOutcome() = TransmissionOutcome::CONFIRMED and
+    self.permitted(r.patient.patientId).notificationEnabled and
+    not self.notification.oclIsUndefined() and claims->excludes(r.referralId)
+  else false endif
+def: claimEffect(id : String, beforeClaims : Set(String)) : Boolean =
+  self.registry.notificationClaims =
+    (if self.notificationCalls = 1 and
+        (self.notificationReply.oclIsUndefined() or self.notificationReply = true)
+     then beforeClaims->including(id) else beforeClaims endif)
+def: sendableEvidence(r : Referral) : Boolean =
+  r.referralPackage.documents->forAll(d |
+    let fresh : MedicalDocument = self.eligibleRecord(d.documentId, r.patient.patientId) in
+    if fresh.oclIsUndefined() then false
+    else not fresh.isSnapshot() and fresh.isCurrent() and fresh.isShareable() and
+         fresh.belongsTo(r.patient.patientId) and self.sameEvidence(d, fresh)
+    endif)
+
+-- Stable structure and creation
+
+context Referral
+inv BR01_INV_01:
+  not self.patient.oclIsUndefined() and not self.practitioner.oclIsUndefined() and
+  not self.centre.oclIsUndefined()
+inv BR03_INV_01:
+  self.referralPackage.oclIsUndefined() or self.referralPackage.referral = self
+inv BR08_INV_01:
+  (self.externalCharge.oclIsUndefined() or self.externalCharge >= 0) and
+  (self.reason.oclIsUndefined() or self.reason.nonblank())
+
+context ReferralRegistry
+inv BR01_INV_02:
+  self.referrals->isUnique(r | r.referralId) and
+  self.referrals->forAll(r | not r.readOnly and not r.referralPackage.oclIsUndefined() and
+    self.find(r.referralId) = r)
+
+context ReferralPackage
+inv BR03_INV_02:
+  not self.referral.oclIsUndefined() and self.referral.referralPackage = self
+inv BR04_INV_01:
+  self.documents->isUnique(d | d.documentId) and
+  self.documents->forAll(d | d.patient.patientId = self.referral.patient.patientId)
+inv BR07_INV_01:
+  (self.status = PackageStatus::PREPARED) = (not self.preparedAt.oclIsUndefined())
+
+context MedicalDocument
+inv BR04_INV_02:
+  not self.patient.oclIsUndefined()
+
+context ReferralManagementSystem::initiateReferral(patientId : String, practitionerId : String, centreId : String) : Referral
+pre BR02_PRE_01:
+  self.canStart(patientId, practitionerId, centreId)
+post BR01_POST_01:
+  let r : Referral = self.registry.find(result.referralId) in
+  not r.oclIsUndefined() and r.oclIsNew() and
+  self.registry.referrals = self.registry.referrals@pre->including(r) and
+  self.initialView(result, patientId, practitionerId, centreId) and
+  r.patient.patientId = patientId and r.practitioner.practitionerId = practitionerId and
+  r.centre = self.destination@pre(centreId) and r.createdAt = result.createdAt and
+  r.cleared() and r.reason.oclIsUndefined() and r.externalCharge.oclIsUndefined() and
+  r.receipts->isEmpty() and r.resolutions->isEmpty() and
+  not self.registry.historyReviewed(r.referralId) and self.exchangeCalls = 0
+post BR03_POST_01:
+  let p : ReferralPackage = self.registry.find(result.referralId).referralPackage in
+  p.documents->isEmpty() and p.gateway.oclIsUndefined() and
+  p.packageId = result.referralPackage.packageId and
+  p.oclIsTypeOf(ReferralPackage) and
+  result.referralPackage.oclIsTypeOf(ReferralPackage)
+
+context ReferralManagementSystem::initiateSpecialistReferral(patientId : String, practitionerId : String, centreId : String, specialty : String) : Referral
+pre BR02_PRE_02:
+  self.canStart(patientId, practitionerId, centreId) and specialty.nonblank()
+post BR01_POST_02:
+  let r : Referral = self.registry.find(result.referralId) in
+  not r.oclIsUndefined() and r.oclIsNew() and
+  self.registry.referrals = self.registry.referrals@pre->including(r) and
+  self.initialView(result, patientId, practitionerId, centreId) and
+  r.patient.patientId = patientId and r.practitioner.practitionerId = practitionerId and
+  r.centre = self.destination@pre(centreId) and r.createdAt = result.createdAt and
+  r.cleared() and r.reason.oclIsUndefined() and r.externalCharge.oclIsUndefined() and
+  r.receipts->isEmpty() and r.resolutions->isEmpty() and
+  not self.registry.historyReviewed(r.referralId) and self.exchangeCalls = 0
+post BR03_POST_02:
+  let p : ReferralPackage = self.registry.find(result.referralId).referralPackage in
+  p.documents->isEmpty() and p.gateway.oclIsUndefined() and
+  p.packageId = result.referralPackage.packageId and
+  p.oclIsTypeOf(SpecialistReferralPackage) and
+  result.referralPackage.oclIsTypeOf(SpecialistReferralPackage) and
+  p.oclAsType(SpecialistReferralPackage).specialty = specialty and
+  result.referralPackage.oclAsType(SpecialistReferralPackage).specialty = specialty
+
+context ReferralManagementSystem::reviewMedicalHistory(patientId : String) : Sequence(MedicalDocument)
+pre BR02_PRE_03:
+  self.practitioner.isAuthorised() and not self.permitted(patientId).oclIsUndefined() and
+  self.registry.editableWorkflows(patientId, self.practitioner.practitionerId)->notEmpty()
+post BR02_POST_01:
+  not self.historyFor(patientId).oclIsUndefined() and result = self.historyFor(patientId) and
+  result->forAll(d | d.isSnapshot() and d.belongsTo(patientId)) and
+  self.registry.reviewedReferrals = self.registry.reviewedReferrals@pre->union(
+    self.registry.editableWorkflows@pre(patientId, self.practitioner.practitionerId)) and
+  self.exchangeCalls = 0
+
+context ReferralManagementSystem::getReferralSnapshot(referralId : String) : Referral
+pre BR02_PRE_04:
+  self.owns(self.registry.find(referralId))
+post BR02_POST_02:
+  let r : Referral = self.registry.find(referralId) in
+  result.readOnly and result.referralId = referralId and
+  result.patient.patientId = r.patient.patientId and result.status = r.status and
+  result.receipts = r.receipts and result.resolutions = r.resolutions and
+  not result.referralPackage.oclIsUndefined() and result.referralPackage.gateway.oclIsUndefined()
+
+-- Evidence, preparation and validation
+
+context ReferralPackage::isComplete() : Boolean
+post BR06_POST_01:
+  result = (self.documents->notEmpty() and self.documents->forAll(d |
+    d.belongsTo(self.referral.patient.patientId) and d.isShareable() and d.isCurrent()))
+
+context ReferralPackage::addDocument(doc : MedicalDocument)
+pre BR05_PRE_01:
+  self.referral.unlocked() and not doc.isSnapshot() and
+  doc.belongsTo(self.referral.patient.patientId) and doc.isCurrent() and doc.isShareable() and
+  self.documents->forAll(d | d.documentId <> doc.documentId)
+post BR04_POST_01:
+  self.documents = self.documents@pre->append(doc) and self.referral.cleared()
+
+context ReferralPackage::prepare() : Boolean
+pre BR07_PRE_01:
+  self.referral.unlocked() and self.referral.referralPackage = self
+post BR07_POST_01:
+  result = self.readyToPrepare@pre() and
+  self.documents = self.documents@pre and
+  (if result then self.status = PackageStatus::PREPARED and
+    self.preparedAt = self.referral.now() and self.referral.status = ReferralStatus::PREPARED
+   else self.referral.cleared() endif)
+
+context SpecialistReferralPackage::prepare() : Boolean
+post BR06_POST_02:
+  result = (self.isComplete@pre() and self.specialty.nonblank())
+
+context Referral::validate() : Boolean
+post BR08_POST_01:
+  result = (if self.referralPackage.oclIsUndefined() then false
+    else self.referralPackage.status = PackageStatus::PREPARED and
+         self.referralPackage.isComplete() and not self.reason.oclIsUndefined() and
+         self.practitioner.isAuthorised()
+    endif)
+
+context ReferralManagementSystem::attachDocument(referralId : String, documentId : String) : Boolean
+post BR05_POST_01:
+  let r : Referral = self.registry.find@pre(referralId) in
+  if self.editable@pre(r) and self.registry.historyReviewed@pre(referralId) and documentId.nonblank()
+  then
+    let d : MedicalDocument = self.eligibleRecord(documentId, r.patient.patientId) in
+    if d.oclIsUndefined() then not result
+    else result = (not d.isSnapshot() and d.documentId = documentId and
+      d.belongsTo(r.patient.patientId) and d.isShareable() and d.isCurrent() and
+      r.referralPackage.documents@pre->forAll(x | x.documentId <> documentId)) and
+      (result implies r.referralPackage.documents = r.referralPackage.documents@pre->append(d))
+    endif
+  else not result endif
+post BR14_POST_01:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.exchangeCalls = 0 and self.registry.referrals = self.registry.referrals@pre and
+  self.registry.reviewedReferrals = self.registry.reviewedReferrals@pre and
+  (not result implies self.reports->notEmpty()) and
+  (if r.oclIsUndefined() then not result
+   else
+    let p : ReferralPackage = r.referralPackage@pre in
+    r.referralPackage = p and r.receipts = r.receipts@pre and r.resolutions = r.resolutions@pre and
+    r.reason = r.reason@pre and
+    r.externalCharge = r.externalCharge@pre and
+    (not result implies p.documents = p.documents@pre) and
+    (if result then r.cleared()
+     else r.status = r.status@pre and p.status = p.status@pre and p.preparedAt = p.preparedAt@pre endif)
+   endif)
+
+context ReferralManagementSystem::removeDocument(referralId : String, documentId : String) : Boolean
+post BR14_POST_02:
+  let r : Referral = self.registry.find@pre(referralId) in
+  if self.editable@pre(r) then
+    result = r.referralPackage.documents@pre->exists(d | d.documentId = documentId) and
+    (result implies r.referralPackage.documents =
+      r.referralPackage.documents@pre->reject(d | d.documentId = documentId))
+  else not result endif
+post BR14_POST_03:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.exchangeCalls = 0 and self.registry.referrals = self.registry.referrals@pre and
+  self.registry.reviewedReferrals = self.registry.reviewedReferrals@pre and
+  (not result implies self.reports->notEmpty()) and
+  (if r.oclIsUndefined() then not result
+   else
+    let p : ReferralPackage = r.referralPackage@pre in
+    r.referralPackage = p and r.receipts = r.receipts@pre and r.resolutions = r.resolutions@pre and
+    r.reason = r.reason@pre and
+    r.externalCharge = r.externalCharge@pre and
+    (not result implies p.documents = p.documents@pre) and
+    (if result then r.cleared()
+     else r.status = r.status@pre and p.status = p.status@pre and p.preparedAt = p.preparedAt@pre endif)
+   endif)
+
+context ReferralManagementSystem::setReferralReason(referralId : String, reason : String) : Boolean
+post BR14_POST_04:
+  let r : Referral = self.registry.find@pre(referralId) in
+  result = (self.editable@pre(r) and reason.nonblank()) and
+  (result implies r.reason = reason)
+post BR14_POST_05:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.exchangeCalls = 0 and self.registry.referrals = self.registry.referrals@pre and
+  self.registry.reviewedReferrals = self.registry.reviewedReferrals@pre and
+  (not result implies self.reports->notEmpty()) and
+  (if r.oclIsUndefined() then not result
+   else
+    let p : ReferralPackage = r.referralPackage@pre in
+    r.referralPackage = p and r.receipts = r.receipts@pre and r.resolutions = r.resolutions@pre and
+    (not result implies r.reason = r.reason@pre) and
+    r.externalCharge = r.externalCharge@pre and
+    p.documents = p.documents@pre and
+    (if result then r.cleared()
+     else r.status = r.status@pre and p.status = p.status@pre and p.preparedAt = p.preparedAt@pre endif)
+   endif)
+
+context ReferralManagementSystem::setExternalCharge(referralId : String, amount : Real) : Boolean
+post BR08_POST_02:
+  let r : Referral = self.registry.find@pre(referralId) in
+  result = (self.editable@pre(r) and (amount.oclIsUndefined() or amount >= 0)) and
+  (result implies r.externalCharge = amount)
+post BR14_POST_06:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.exchangeCalls = 0 and self.registry.referrals = self.registry.referrals@pre and
+  self.registry.reviewedReferrals = self.registry.reviewedReferrals@pre and
+  (not result implies self.reports->notEmpty()) and
+  (if r.oclIsUndefined() then not result
+   else
+    let p : ReferralPackage = r.referralPackage@pre in
+    r.referralPackage = p and r.receipts = r.receipts@pre and r.resolutions = r.resolutions@pre and
+    r.reason = r.reason@pre and
+    (not result implies r.externalCharge = r.externalCharge@pre) and
+    p.documents = p.documents@pre and
+    (if result then r.cleared()
+     else r.status = r.status@pre and p.status = p.status@pre and p.preparedAt = p.preparedAt@pre endif)
+   endif)
+
+context ReferralManagementSystem::preparePackage(referralId : String) : Boolean
+post BR07_POST_02:
+  let r : Referral = self.registry.find@pre(referralId) in
+  if self.editable@pre(r) then
+    result = r.referralPackage.readyToPrepare@pre() and
+    (if result then r.status = ReferralStatus::PREPARED and
+      r.referralPackage.status = PackageStatus::PREPARED and r.referralPackage.preparedAt = r.now()
+     else r.cleared() endif)
+  else not result endif
+post BR14_POST_07:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.exchangeCalls = 0 and self.registry.referrals = self.registry.referrals@pre and
+  self.registry.reviewedReferrals = self.registry.reviewedReferrals@pre and
+  (not result implies self.reports->notEmpty()) and
+  (if r.oclIsUndefined() then not result
+   else
+    let p : ReferralPackage = r.referralPackage@pre in
+    r.referralPackage = p and r.receipts = r.receipts@pre and r.resolutions = r.resolutions@pre and
+    r.reason = r.reason@pre and
+    r.externalCharge = r.externalCharge@pre and
+    p.documents = p.documents@pre and
+    (if self.editable@pre(r) then true
+     else r.status = r.status@pre and p.status = p.status@pre and p.preparedAt = p.preparedAt@pre endif)
+   endif)
+
+context ReferralManagementSystem::validateReferral(referralId : String) : Boolean
+post BR08_POST_03:
+  let r : Referral = self.registry.find@pre(referralId) in
+  if self.editable@pre(r) then
+    result = r.validate@pre() and
+    (if result then r.status = ReferralStatus::VALIDATED and
+      r.referralPackage.status = r.referralPackage.status@pre and
+      r.referralPackage.preparedAt = r.referralPackage.preparedAt@pre
+     else if r.referralPackage.status@pre = PackageStatus::PREPARED and
+             not r.referralPackage.isComplete@pre() then r.cleared()
+          else r.status = r.status@pre and r.referralPackage.status = r.referralPackage.status@pre and
+               r.referralPackage.preparedAt = r.referralPackage.preparedAt@pre endif
+     endif)
+  else not result endif
+post BR14_POST_08:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.exchangeCalls = 0 and self.registry.referrals = self.registry.referrals@pre and
+  self.registry.reviewedReferrals = self.registry.reviewedReferrals@pre and
+  (not result implies self.reports->notEmpty()) and
+  (if r.oclIsUndefined() then not result
+   else
+    let p : ReferralPackage = r.referralPackage@pre in
+    r.referralPackage = p and r.receipts = r.receipts@pre and r.resolutions = r.resolutions@pre and
+    r.reason = r.reason@pre and
+    r.externalCharge = r.externalCharge@pre and
+    p.documents = p.documents@pre and
+    (if self.editable@pre(r) then true
+     else r.status = r.status@pre and p.status = p.status@pre and p.preparedAt = p.preparedAt@pre endif)
+   endif)
+
+-- Bridge, dispatch and recorded history
+
+context ReferralRegistry
+inv BR10_INV_01:
+  let attempts : Bag(TransmissionReceipt) = self.referrals->collect(r | r.receipts) in
+  attempts->isUnique(t | t.submissionId) and attempts->isUnique(t | t.receiptId)
+
+context Referral
+inv BR10_INV_02:
+  self.receipts->isUnique(t | t.submissionId) and self.receipts->forAll(t |
+    t.attemptNo = self.receipts->indexOf(t) and (self.readOnly or t.referral = self))
+inv BR12_INV_01:
+  self.resolutions->isUnique(x | x.submissionId) and
+  self.resolutions->forAll(x | x.centreId = self.centre.centreId and
+    x.referralId = self.referralId and x.outcome <> TransmissionOutcome::UNKNOWN and
+    self.receipts->exists(t | t.submissionId = x.submissionId and
+      t.outcome = TransmissionOutcome::UNKNOWN))
+
+context TransmissionReceipt
+inv BR10_INV_03:
+  self.attemptNo > 0 and self.submissionId.nonblank() and
+  self.receiptId = 'RCPT-'.concat(self.submissionId) and
+  not self.referral.oclIsUndefined()
+
+context TransmissionReceipt::isSuccessful() : Boolean
+post BR11_POST_01:
+  result = (self.outcome = TransmissionOutcome::CONFIRMED)
+
+context Referral::effectiveOutcome() : TransmissionOutcome
+post BR12_POST_01:
+  if self.receipts->isEmpty() then result.oclIsUndefined()
+  else
+    let t : TransmissionReceipt = self.receipts->last() in
+    if self.resolutions->isEmpty() then result = t.outcome
+    else
+      let x : TransmissionResolution = self.resolutions->last() in
+      result = (if x.submissionId = t.submissionId then x.outcome else t.outcome endif)
+    endif
+  endif
+
+context ReferralPackage::transmitTo(centre : MedicalCentre, submissionId : String) : TransmissionReceipt
+pre BR09_PRE_01:
+  self.referral.referralPackage = self and centre = self.referral.centre and self.compatible(centre)
+pre BR12_PRE_01:
+  self.referral.unlocked() and self.referral.status = ReferralStatus::VALIDATED and
+  self.referral.validate() and submissionId.nonblank() and submissionId.isTrimmed() and
+  self.referral.receipts->forAll(t | t.submissionId <> submissionId)
+post BR10_POST_01:
+  let a : Dispatch = self.referral.dispatch in
+  not a.oclIsUndefined() and a.result = result and a.submissionId = submissionId and
+  result.referral = self.referral and result.submissionId = submissionId and
+  result.attemptNo = a.attemptNo and a.attemptNo = self.referral.receipts@pre->size() + 1 and
+  result.sentAt = a.sentAt and self.referral.receipts = self.referral.receipts@pre and
+  (result.outcome = TransmissionOutcome::CONFIRMED implies a.reception = TransmissionOutcome::CONFIRMED) and
+  (result.outcome = TransmissionOutcome::FAILED implies
+    (a.reception.oclIsUndefined() or a.reception = TransmissionOutcome::FAILED))
+
+context IReferralExchange::transmit(pkg : ReferralPackage, centre : MedicalCentre, submissionId : String) : TransmissionReceipt
+pre BR09_PRE_02:
+  pkg.gateway = self and pkg.compatible(centre) and pkg.referral.centre = centre and
+  not pkg.referral.dispatch.oclIsUndefined() and pkg.referral.dispatch.submissionId = submissionId
+post BR11_POST_02:
+  result.submissionId = submissionId and result.referral = pkg.referral and
+  not pkg.referral.dispatch.reception.oclIsUndefined() and
+  result.outcome = pkg.referral.dispatch.reception
+
+context Referral::recordReceipt(receipt : TransmissionReceipt)
+pre BR10_PRE_01:
+  not self.readOnly and not self.dispatch.oclIsUndefined() and
+  not self.dispatch.result.oclIsUndefined() and receipt = self.dispatch.result and
+  receipt.referral = self and receipt.attemptNo = self.receipts->size() + 1 and
+  receipt.submissionId = self.dispatch.submissionId
+post BR10_POST_02:
+  self.receipts = self.receipts@pre->append(receipt) and self.dispatch.oclIsUndefined() and
+  self.resolutions = self.resolutions@pre and self.reflects(receipt.outcome) and
+  self.receipts@pre->forAll(t | t.receiptId = t.receiptId@pre and
+    t.submissionId = t.submissionId@pre and t.attemptNo = t.attemptNo@pre and
+    t.sentAt = t.sentAt@pre and t.outcome = t.outcome@pre and t.referral = t.referral@pre)
+
+context ReferralManagementSystem::submitReferral(referralId : String) : TransmissionReceipt
+pre BR12_PRE_02:
+  let r : Referral = self.registry.find(referralId) in
+  if self.editable(r) then r.status = ReferralStatus::VALIDATED and
+    not self.registry.submissionPending
+  else false endif
+post BR05_POST_02:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.sendableEvidence@pre(r) and r.validate@pre() and r.referralPackage = r.referralPackage@pre and
+  r.referralPackage.documents = r.referralPackage.documents@pre
+post BR09_POST_01:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.destination@pre(r.centre.centreId) = r.centre and
+  r.referralPackage.gateway = self.route@pre(r.centre.deliveryMode) and
+  r.referralPackage.compatible(r.centre) and self.exchangeCalls = 1
+post BR10_POST_03:
+  let r : Referral = self.registry.find@pre(referralId) in
+  result.oclIsNew() and r.receipts = r.receipts@pre->append(result) and
+  result.referral = r and r.resolutions = r.resolutions@pre and r.dispatch.oclIsUndefined() and
+  self.registry.submissionSequence = self.registry.submissionSequence@pre + 1 and
+  not self.registry.submissionPending and r.reflects(result.outcome) and
+  r.effectiveOutcome() = result.outcome
+post BR13_POST_01:
+  let r : Referral = self.registry.find@pre(referralId) in
+  let priorClaims : Set(String) = self.registry.notificationClaims@pre in
+  self.reports->notEmpty() and
+  self.notificationCalls = (if self.canNotify(r, priorClaims) then 1 else 0 endif) and
+  self.claimEffect(referralId, priorClaims)
+
+-- Resolution, replay and notification
+
+context Referral::applyResolution(decision : TransmissionResolution)
+pre BR12_PRE_03:
+  not self.readOnly and self.dispatch.oclIsUndefined() and
+  self.effectiveOutcome() = TransmissionOutcome::UNKNOWN and self.receipts->notEmpty() and
+  decision.submissionId = self.receipts->last().submissionId and
+  decision.referralId = self.referralId and decision.centreId = self.centre.centreId and
+  decision.outcome <> TransmissionOutcome::UNKNOWN
+post BR12_POST_02:
+  self.receipts = self.receipts@pre and self.resolutions = self.resolutions@pre->append(decision) and
+  self.reflects(decision.outcome) and self.effectiveOutcome() = decision.outcome
+
+context ReferralManagementSystem::reconcileReferral(referralId : String, submissionId : String) : TransmissionOutcome
+pre BR12_PRE_04:
+  let r : Referral = self.registry.find(referralId) in
+  if self.owns(r) then
+    r.resolutions->exists(x | x.submissionId = submissionId) or
+    (r.effectiveOutcome() = TransmissionOutcome::UNKNOWN and
+     r.receipts->notEmpty() and r.receipts->last().submissionId = submissionId)
+  else false endif
+post BR12_POST_03:
+  let r : Referral = self.registry.find@pre(referralId) in
+  let prior : Sequence(TransmissionResolution) = r.resolutions@pre->select(x | x.submissionId = submissionId) in
+  self.exchangeCalls = 0 and r.receipts = r.receipts@pre and
+  self.registry.submissionSequence = self.registry.submissionSequence@pre and
+  (if prior->notEmpty() then
+    result = prior->first().outcome and self.lookupCalls = 0 and self.notificationCalls = 0 and
+    self.reports->isEmpty() and r.resolutions = r.resolutions@pre and r.status = r.status@pre
+   else
+    let x : TransmissionResolution = self.resolutionReply in
+    let trusted : Boolean = self.destination@pre(r.centre.centreId) = r.centre in
+    self.lookupCalls = (if trusted then 1 else 0 endif) and
+    result = r.effectiveOutcome() and self.reports->notEmpty() and
+    (if (if trusted and not x.oclIsUndefined() then
+           x.centreId = r.centre.centreId and x.referralId = referralId and
+           x.submissionId = submissionId and x.outcome <> TransmissionOutcome::UNKNOWN
+         else false endif)
+     then r.resolutions = r.resolutions@pre->append(x) and result = x.outcome and r.reflects(result)
+     else r.resolutions = r.resolutions@pre and result = TransmissionOutcome::UNKNOWN and
+          r.status = r.status@pre endif)
+   endif)
+post BR13_POST_02:
+  let r : Referral = self.registry.find@pre(referralId) in
+  let priorClaims : Set(String) = self.registry.notificationClaims@pre in
+  let replay : Boolean = r.resolutions@pre->exists(x | x.submissionId = submissionId) in
+  self.notificationCalls = (if not replay and self.canNotify(r, priorClaims) then 1 else 0 endif) and
+  self.claimEffect(referralId, priorClaims)
+
+context ReferralManagementSystem::notifyPatient(referralId : String) : Boolean
+post BR13_POST_03:
+  let r : Referral = self.registry.find@pre(referralId) in
+  let allowed : Boolean = self.canNotify@pre(r, self.registry.notificationClaims@pre) in
+  self.notificationCalls = (if allowed then 1 else 0 endif) and
+  result = (allowed and self.notificationReply = true) and
+  self.claimEffect(referralId, self.registry.notificationClaims@pre) and
+  (not result implies self.reports->notEmpty())
+post BR13_POST_04:
+  let r : Referral = self.registry.find@pre(referralId) in
+  self.exchangeCalls = 0 and self.lookupCalls = 0 and
+  (if r.oclIsUndefined() then not result
+   else r.status = r.status@pre and r.receipts = r.receipts@pre and
+        r.resolutions = r.resolutions@pre and r.effectiveOutcome() = r.effectiveOutcome@pre()
+   endif)
